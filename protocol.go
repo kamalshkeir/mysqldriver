@@ -844,18 +844,25 @@ func parseBinaryRowInto(pkt []byte, cols []colMeta, dst []rawCol, numBuf [][8]by
 			if pos < len(pkt) {
 				l := int(pkt[pos])
 				pos++
+				if l == 0 || pos+l > len(pkt) {
+					if pos+l <= len(pkt) {
+						pos += l
+					}
+					dst[i] = rawCol{data: nil, isNull: true}
+					continue
+				}
 				var t time.Time
-				if l >= 4 && pos+4 <= len(pkt) {
+				if l >= 4 {
 					yr := int(binary.LittleEndian.Uint16(pkt[pos : pos+2]))
 					mo := time.Month(pkt[pos+2])
 					dy := int(pkt[pos+3])
 					var hr, mn, sc, us int
-					if l >= 7 && pos+7 <= len(pkt) {
+					if l >= 7 {
 						hr = int(pkt[pos+4])
 						mn = int(pkt[pos+5])
 						sc = int(pkt[pos+6])
 					}
-					if l >= 11 && pos+11 <= len(pkt) {
+					if l >= 11 {
 						us = int(binary.LittleEndian.Uint32(pkt[pos+7 : pos+11]))
 					}
 					t = time.Date(yr, mo, dy, hr, mn, sc, us*1000, time.UTC)
@@ -864,6 +871,47 @@ func parseBinaryRowInto(pkt []byte, cols []colMeta, dst []rawCol, numBuf [][8]by
 				usec := (t.Unix()-pgEpochUnixSec)*1_000_000 + int64(t.Nanosecond()/1000)
 				binary.BigEndian.PutUint64(numBuf[i][:], uint64(usec))
 				dst[i] = rawCol{data: numBuf[i][:], isNull: false}
+			}
+		case fieldTypeTime:
+			if pos < len(pkt) {
+				l := int(pkt[pos])
+				pos++
+				if l == 0 {
+					dst[i] = rawCol{data: []byte("00:00:00"), isNull: false}
+					continue
+				}
+				if pos+l > len(pkt) {
+					dst[i] = rawCol{data: nil, isNull: true}
+					continue
+				}
+				isNeg := pkt[pos] != 0
+				var days, hr, mn, sc, us uint32
+				if l >= 8 {
+					days = binary.LittleEndian.Uint32(pkt[pos+1 : pos+5])
+					hr = uint32(pkt[pos+5])
+					mn = uint32(pkt[pos+6])
+					sc = uint32(pkt[pos+7])
+				}
+				if l >= 12 {
+					us = binary.LittleEndian.Uint32(pkt[pos+8 : pos+12])
+				}
+				pos += l
+				totalHrs := days*24 + hr
+				var s string
+				if isNeg {
+					if us > 0 {
+						s = fmt.Sprintf("-%02d:%02d:%02d.%06d", totalHrs, mn, sc, us)
+					} else {
+						s = fmt.Sprintf("-%02d:%02d:%02d", totalHrs, mn, sc)
+					}
+				} else {
+					if us > 0 {
+						s = fmt.Sprintf("%02d:%02d:%02d.%06d", totalHrs, mn, sc, us)
+					} else {
+						s = fmt.Sprintf("%02d:%02d:%02d", totalHrs, mn, sc)
+					}
+				}
+				dst[i] = rawCol{data: []byte(s), isNull: false}
 			}
 		default:
 			// Length-encoded string/blob/decimal/JSON: zero-copy sub-slice into rbuf!

@@ -40,6 +40,18 @@ func OpenBinary(dsn string, maxConns int) (*DirectPool, error) {
 	return p, nil
 }
 
+func (p *DirectPool) redialOrReleaseSem(ctx context.Context) (*mysqlConn, error) {
+	c, err := dialMySQLConn(ctx, p.cfg)
+	if err != nil {
+		select {
+		case <-p.sem:
+		default:
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
 func (p *DirectPool) acquire(ctx context.Context) (*mysqlConn, error) {
 	if p.closed.Load() {
 		return nil, errors.New("mysqldriver: pool is closed")
@@ -52,18 +64,13 @@ func (p *DirectPool) acquire(ctx context.Context) (*mysqlConn, error) {
 		if c != nil {
 			c.closeConn()
 		}
-		return dialMySQLConn(ctx, p.cfg)
+		return p.redialOrReleaseSem(ctx)
 	default:
 	}
 
 	select {
 	case p.sem <- struct{}{}:
-		c, err := dialMySQLConn(ctx, p.cfg)
-		if err != nil {
-			<-p.sem
-			return nil, err
-		}
-		return c, nil
+		return p.redialOrReleaseSem(ctx)
 	default:
 	}
 
@@ -75,7 +82,7 @@ func (p *DirectPool) acquire(ctx context.Context) (*mysqlConn, error) {
 		if c != nil {
 			c.closeConn()
 		}
-		return dialMySQLConn(context.Background(), p.cfg)
+		return p.redialOrReleaseSem(context.Background())
 	}
 	select {
 	case c := <-p.idle:
@@ -85,7 +92,7 @@ func (p *DirectPool) acquire(ctx context.Context) (*mysqlConn, error) {
 		if c != nil {
 			c.closeConn()
 		}
-		return dialMySQLConn(ctx, p.cfg)
+		return p.redialOrReleaseSem(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -284,7 +291,7 @@ func (r *BinaryRows) Next() bool {
 		r.done = true
 		return false
 	}
-	if pkt[0] == pktEOF && len(pkt) < 9 {
+	if pkt[0] == pktEOF {
 		r.done = true
 		return false
 	}
@@ -323,7 +330,7 @@ func (r *BinaryRows) Close() error {
 					}
 					break
 				}
-				if len(pkt) > 0 && ((pkt[0] == pktEOF && len(pkt) < 9) || pkt[0] == pktERR) {
+				if len(pkt) > 0 && (pkt[0] == pktEOF || pkt[0] == pktERR) {
 					break
 				}
 			}
@@ -347,15 +354,22 @@ func (r *BinaryRows) Close() error {
 // ExecBinary executes a parameterized INSERT/UPDATE/DELETE directly on MySQL/MariaDB
 // and returns rowsAffected without database/sql overhead.
 func (p *DirectPool) ExecBinary(ctx context.Context, query string, args ...any) (int64, error) {
+	_, aff, err := p.ExecInsertBinary(ctx, query, args...)
+	return aff, err
+}
+
+// ExecInsertBinary executes a parameterized INSERT/UPDATE/DELETE directly on MySQL/MariaDB
+// and returns (lastInsertID, rowsAffected, err) without database/sql overhead.
+func (p *DirectPool) ExecInsertBinary(ctx context.Context, query string, args ...any) (int64, int64, error) {
 	c, err := p.acquire(ctx)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer p.release(c)
 
 	ps, cached, err := c.getOrPrepare(ctx, query)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !cached {
 		defer c.closeStmt(ps.id)
@@ -363,19 +377,20 @@ func (p *DirectPool) ExecBinary(ctx context.Context, query string, args ...any) 
 
 	c.setDeadline(ctx)
 	if err := c.writeStmtExecute(ps.id, args); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	pkt, err := c.readPacket()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if len(pkt) == 0 || pkt[0] == pktERR {
-		return 0, parseErrPacket(pkt)
+		return 0, 0, parseErrPacket(pkt)
 	}
 	if pkt[0] == pktOK && len(pkt) > 1 {
-		aff, _ := readLenEncInt(pkt[1:])
-		return int64(aff), nil
+		aff, n1 := readLenEncInt(pkt[1:])
+		lastID, _ := readLenEncInt(pkt[1+n1:])
+		return int64(lastID), int64(aff), nil
 	}
-	return 0, nil
+	return 0, 0, nil
 }

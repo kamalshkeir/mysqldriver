@@ -330,7 +330,7 @@ func (r *sqlRows) Close() error {
 	if !r.done && !r.mc.bad {
 		for {
 			pkt, err := r.mc.readPacket()
-			if err != nil || len(pkt) == 0 || (pkt[0] == pktEOF && len(pkt) < 9) || pkt[0] == pktERR {
+			if err != nil || len(pkt) == 0 || pkt[0] == pktEOF || pkt[0] == pktERR {
 				break
 			}
 		}
@@ -351,7 +351,7 @@ func (r *sqlRows) Next(dest []driver.Value) error {
 		r.done = true
 		return err
 	}
-	if len(pkt) == 0 || (pkt[0] == pktEOF && len(pkt) < 9) {
+	if len(pkt) == 0 || pkt[0] == pktEOF {
 		r.done = true
 		return io.EOF
 	}

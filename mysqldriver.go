@@ -2,12 +2,10 @@ package mysqldriver
 
 import (
 	"database/sql/driver"
-
-	"github.com/go-sql-driver/mysql"
 )
 
 var Used = false
-var cd = mysql.MySQLDriver{}
+var cd = Driver{}
 
 func Use() driver.Driver {
 	Used = true
